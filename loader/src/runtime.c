@@ -81,7 +81,7 @@ int jvmr_invoke_static(uint16_t constant_pool_index) {
 	if (!runtime_class) { fprintf(stderr, "[JVMR/ERROR] invokestatic has no active class.\n"); current_frame.pc = UINT32_MAX; return -1; }
 	const JVMR_Class *owner_class; const JVMR_Method *method = resolve_method(constant_pool_index,&owner_class,NULL,NULL);
 	int arguments = descriptor_arguments(method ? method->descriptor : NULL);
-	if (!method || arguments < 0) { fprintf(stderr, "[JVMR/ERROR] cannot resolve invokestatic constant-pool entry #%u.\n", constant_pool_index); current_frame.pc = UINT32_MAX; return -1; }
+	if (!method || arguments < 0) { const JVMR_Constant *ref=runtime_class&&constant_pool_index<runtime_class->constant_pool_count?&runtime_class->constant_pool[constant_pool_index]:NULL; const JVMR_Constant *owner=ref&&ref->value.pair.left<runtime_class->constant_pool_count?&runtime_class->constant_pool[ref->value.pair.left]:NULL; const JVMR_Constant *nt=ref&&ref->value.pair.right<runtime_class->constant_pool_count?&runtime_class->constant_pool[ref->value.pair.right]:NULL; const char *owner_name=owner&&owner->tag==JVMR_CP_CLASS?cp_utf8(runtime_class,owner->value.index):"?"; const char *name=nt&&nt->tag==JVMR_CP_NAMEANDTYPE?cp_utf8(runtime_class,nt->value.pair.left):"?"; const char *descriptor=nt&&nt->tag==JVMR_CP_NAMEANDTYPE?cp_utf8(runtime_class,nt->value.pair.right):"?"; fprintf(stderr, "[JVMR/ERROR] cannot resolve invokestatic #%u %s.%s%s.\n", constant_pool_index,owner_name?owner_name:"?",name?name:"?",descriptor?descriptor:"?"); current_frame.pc = UINT32_MAX; return -1; }
 	if (jvmr_ensure_initialized(owner_class)) { current_frame.pc=UINT32_MAX; return -1; }
 	if (arguments > current_frame.sp || call_depth >= JVMR_CALL_STACK_MAX) { fprintf(stderr, "[JVMR/ERROR] invalid invokestatic arguments or call-stack overflow.\n"); current_frame.pc = UINT32_MAX; return -1; }
 	if (jvmr_native_invoke(owner_class,method,1)==0) return 0;
@@ -124,15 +124,21 @@ int jvmr_invoke_interface(uint16_t constant_pool_index) {
 	const char *owner_name,*name,*descriptor;if(reference_info(constant_pool_index,&owner_name,&name,&descriptor))return -1;
 	int arguments=descriptor_arguments(descriptor);if(arguments<0||current_frame.sp<arguments+1||call_depth>=JVMR_CALL_STACK_MAX){current_frame.pc=UINT32_MAX;return -1;}
 	uint64_t receiver=current_frame.stack[current_frame.sp-arguments-1];const JVMR_Class *receiver_class=jvmr_heap_object_class(receiver);const JVMR_Class *implementation_class=receiver_class;const JVMR_Method *method=receiver_class?jvmr_class_find_method(receiver_class,name,descriptor):NULL;const uint64_t *captured=NULL;uint16_t captured_count=0;int lambda=jvmr_heap_lambda_info(receiver,&implementation_class,&method,&captured,&captured_count)==0;
+	if(!lambda&&receiver_class&&runtime_loader){int32_t string_length; if(!jvmr_heap_string_length(receiver,&string_length)){const JVMR_Class *string_class=jvmr_classloader_load(runtime_loader,"java/lang/String",NULL,0);const JVMR_Method *string_method=string_class?jvmr_class_find_method(string_class,name,descriptor):NULL;if(string_method){method=string_method;implementation_class=string_class;}}}
 	if(!method&&owner_name&&!strcmp(owner_name,"jdk/internal/access/JavaIOFileDescriptorAccess")){
 		if(!strcmp(name,"getAppend")&&!strcmp(descriptor,"(Ljava/io/FileDescriptor;)Z")){current_frame.sp-=arguments+1;current_frame.stack[current_frame.sp++]=0;return 0;}
 		if(!strcmp(name,"get")&&!strcmp(descriptor,"(Ljava/io/FileDescriptor;)I")){current_frame.sp-=arguments+1;current_frame.stack[current_frame.sp++]=(uint32_t)-1;return 0;}
 		if(!strcmp(name,"getHandle")&&!strcmp(descriptor,"(Ljava/io/FileDescriptor;)J")){current_frame.sp-=arguments+1;current_frame.stack[current_frame.sp++]=0;return 0;}
 		if(!strcmp(name,"set")||!strcmp(name,"setAppend")||!strcmp(name,"close")||!strcmp(name,"registerCleanup")||!strcmp(name,"unregisterCleanup")||!strcmp(name,"setHandle")){current_frame.sp-=arguments+1;if(descriptor[strlen(descriptor)-1]=='V')return 0;}
 	}
+	if(owner_name&&!strcmp(owner_name,"jdk/internal/access/JavaLangAccess")){
+		if(!strcmp(name,"defineUnnamedModule")&&!strcmp(descriptor,"(Ljava/lang/ClassLoader;)Ljava/lang/Module;")){const JVMR_Class *module_class=jvmr_runtime_load_class_name("java/lang/Module");int module=module_class?jvmr_heap_new_object(module_class):-1;if(module<0){current_frame.pc=UINT32_MAX;return -1;}current_frame.sp-=arguments+1;current_frame.stack[current_frame.sp++]=(uint64_t)module;return 0;}
+		if(!strcmp(name,"addEnableNativeAccess")&&!strcmp(descriptor,"(Ljava/lang/Module;)Ljava/lang/Module;")){uint64_t module=current_frame.stack[--current_frame.sp];current_frame.sp--;current_frame.stack[current_frame.sp++]=module;return 0;}
+		if((!strcmp(name,"addReads")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/Module;)V"))||(!strcmp(name,"addReadsAllUnnamed")&&!strcmp(descriptor,"(Ljava/lang/Module;)V"))||(!strcmp(name,"addExports")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/String;)V"))||(!strcmp(name,"addExportsToAllUnnamed")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/String;)V"))||(!strcmp(name,"addOpens")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/String;Ljava/lang/Module;)V"))||(!strcmp(name,"addOpensToAllUnnamed")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/String;)V"))||(!strcmp(name,"addUses")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/Class;)V"))){current_frame.sp-=arguments+1;return 0;}
+	}
 	if(owner_name&&(!strcmp(owner_name,"java/nio/file/DirectoryStream")||!strcmp(owner_name,"java/io/Closeable")||!strcmp(owner_name,"java/lang/AutoCloseable")||!strcmp(owner_name,"java/util/stream/BaseStream")||!strcmp(owner_name,"java/util/stream/Stream"))&&!strcmp(name,"close")&&!strcmp(descriptor,"()V")){current_frame.sp-=arguments+1;return 0;}
 	if(!method&&owner_name&&!strcmp(owner_name,"java/util/stream/Stream")&&!strcmp(name,"iterator")&&!strcmp(descriptor,"()Ljava/util/Iterator;")){const JVMR_Class *stream_class=runtime_loader?jvmr_classloader_load(runtime_loader,owner_name,NULL,0):NULL;const JVMR_Class *base_class=runtime_loader?jvmr_classloader_load(runtime_loader,"java/util/stream/BaseStream",NULL,0):NULL;const JVMR_Method *base_method=base_class?jvmr_class_find_method(base_class,name,descriptor):NULL;if(stream_class&&base_method&&jvmr_native_invoke(stream_class,base_method,0)==0)return 0;}
-	const JVMR_Class *native_owner=owner_name&&runtime_loader?jvmr_classloader_load(runtime_loader,owner_name,NULL,0):implementation_class;
+	const JVMR_Class *native_owner=method&&implementation_class?implementation_class:(owner_name&&runtime_loader?jvmr_classloader_load(runtime_loader,owner_name,NULL,0):implementation_class);
 	const JVMR_Method *native_method=method;
 	if(!native_method&&native_owner)native_method=jvmr_class_find_method(native_owner,name,descriptor);
 	if(jvmr_native_invoke(native_owner,native_method,0)==0)return 0;
@@ -215,6 +221,14 @@ int jvmr_execute_class_method_args(const JVMR_Class *klass, const char *name, co
 	jvm_execute((uint8_t *)method->code, method->code_length);
 	runtime_class = NULL; runtime_method = NULL;
 	return 0;
+}
+int jvmr_execute_instance_method(const JVMR_Class *klass, const char *name, const char *descriptor) {
+	if(!klass||!name||!descriptor)return -1;
+	const JVMR_Method *method=jvmr_class_find_method(klass,name,descriptor),*constructor=jvmr_class_find_method(klass,"<init>","()V");
+	if(!method||!method->code||(method->access_flags&0x0008))return -1;
+	int object=jvmr_heap_new_object(klass);if(object<0)return -1;
+	if(constructor&&constructor->code){runtime_class=klass;runtime_method=constructor;call_depth=0;memset(&current_frame,0,sizeof(current_frame));current_frame.locals[0]=(uint64_t)object;jvm_execute((uint8_t *)constructor->code,constructor->code_length);if(current_frame.sp!=0){runtime_class=NULL;runtime_method=NULL;return -1;}}
+	runtime_class=klass;runtime_method=method;call_depth=0;memset(&current_frame,0,sizeof(current_frame));current_frame.locals[0]=(uint64_t)object;jvm_execute((uint8_t *)method->code,method->code_length);runtime_class=NULL;runtime_method=NULL;return 0;
 }
 
 const JVMR_Class *jvmr_runtime_class(void) { return runtime_class; }

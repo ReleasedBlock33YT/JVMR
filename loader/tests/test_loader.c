@@ -588,6 +588,8 @@ static void test_class_loader(void) {
 	CHECK(loader && jvmr_classloader_add_path(loader,"loader/build") == 0,"directory class path is accepted");
 	const JVMR_Class *klass=loader?jvmr_classloader_load(loader,"Fixture",error,sizeof(error)):NULL;
 	CHECK(klass!=NULL,"class loader finds a class in a directory");
+	const JVMR_Class *legacy=loader?jvmr_classloader_load(loader,"Legacy",error,sizeof(error)):NULL;
+	CHECK(legacy!=NULL&&legacy->major_version==61,"Java 21 runtime accepts Java 17 dependency classes");
 	JVMR_ClassLoader *jar_loader=jvmr_classloader_create();
 	CHECK(jar_loader && jvmr_classloader_add_path(jar_loader,"loader/build/fixture.jar") == 0,"JAR class path is accepted");
 	const JVMR_Class *jar_klass=jar_loader?jvmr_classloader_load(jar_loader,"Fixture",error,sizeof(error)):NULL;

@@ -46,7 +46,7 @@ int jvmr_class_parse(const uint8_t *data, size_t length, JVMR_Class *out, char *
 	memset(out,0,sizeof(*out));
 	if (u4(&r,&magic)||magic!=JVMR_CLASS_MAGIC) return fail(error,error_length,"invalid class magic");
 	if (u2(&r,&out->minor_version)||u2(&r,&out->major_version)) return fail(error,error_length,"truncated version");
-	if (out->major_version != JVMR_JAVA21_MAJOR) return fail(error,error_length,"unsupported class version %u.%u (Java 21 requires major %u)",out->major_version,out->minor_version,JVMR_JAVA21_MAJOR);
+	if (out->major_version < 45 || out->major_version > JVMR_JAVA21_MAJOR) return fail(error,error_length,"unsupported class version %u.%u (runtime supports class majors 45 through %u)",out->major_version,out->minor_version,JVMR_JAVA21_MAJOR);
 	if (u2(&r,&cp_count)||cp_count<1) return fail(error,error_length,"invalid constant-pool count");
 	out->constant_pool_count=cp_count; out->constant_pool=calloc(cp_count,sizeof(*out->constant_pool));
 	if (!out->constant_pool) return fail(error,error_length,"out of memory");

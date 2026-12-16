@@ -9,6 +9,7 @@
 
 int jvmr_execute_class_method(const JVMR_Class *klass, const char *name, const char *descriptor);
 int jvmr_execute_class_method_args(const JVMR_Class *klass, const char *name, const char *descriptor, const uint64_t *arguments, uint16_t argument_count);
+int jvmr_execute_instance_method(const JVMR_Class *klass, const char *name, const char *descriptor);
 void jvmr_runtime_set_classloader(JVMR_ClassLoader *loader);
 int jvmr_invoke_static(uint16_t constant_pool_index);
 int jvmr_invoke_instance(uint16_t constant_pool_index);

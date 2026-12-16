@@ -82,8 +82,9 @@ static int run_classpath(int argc, char **argv) {
 		free(paths); jvmr_classloader_destroy(loader); return INIT_FAIL;
 	}
 	jvmr_runtime_set_classloader(loader);
-	const char *method_name = argc > 4 ? argv[4] : "main";
-	const char *descriptor = argc > 5 ? argv[5] : "([Ljava/lang/String;)V";
+	int instance = argc > 4 && !strcmp(argv[4], "--instance");
+	const char *method_name = instance ? (argc > 5 ? argv[5] : "") : (argc > 4 ? argv[4] : "main");
+	const char *descriptor = instance ? (argc > 6 ? argv[6] : "") : (argc > 5 ? argv[5] : "([Ljava/lang/String;)V");
 	uint64_t arguments[1] = { 0 };
 	uint16_t argument_count = 0;
 	if (!strcmp(method_name, "main") && !strcmp(descriptor, "([Ljava/lang/String;)V")) {
@@ -98,7 +99,7 @@ static int run_classpath(int argc, char **argv) {
 		arguments[0] = (uint64_t)array;
 		argument_count = 1;
 	}
-	int result = jvmr_execute_class_method_args(klass, method_name, descriptor, arguments, argument_count);
+	int result = instance ? jvmr_execute_instance_method(klass, method_name, descriptor) : jvmr_execute_class_method_args(klass, method_name, descriptor, arguments, argument_count);
 	if (result != 0) fprintf(stderr, "[JVMR/ERROR] method %s%s was not found or failed.\n", method_name, descriptor);
 	else if (current_frame.sp > 0) printf("[JVMR/INFO] result: %llu\n", (unsigned long long)current_frame.stack[current_frame.sp - 1]);
 	jvmr_runtime_set_classloader(NULL);
