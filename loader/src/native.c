@@ -420,6 +420,7 @@ int jvmr_native_invoke(const JVMR_Class *c,const JVMR_Method *m,int is_static){
 	if(!is_static&&matches(c,m,"java/lang/String","equals","(Ljava/lang/Object;)Z")){uint64_t right=current_frame.stack[--current_frame.sp],left=current_frame.stack[--current_frame.sp];int equal=0;if(right)jvmr_heap_string_equals(left,right,&equal);current_frame.stack[current_frame.sp++]=(uint32_t)equal;return 0;}
 	if(!is_static&&matches(c,m,"java/lang/String","hashCode","()I")){uint64_t receiver=current_frame.stack[--current_frame.sp];current_frame.stack[current_frame.sp++]=(uint32_t)jvmr_heap_string_hash(receiver);return 0;}
 	if(!is_static&&matches(c,m,"java/lang/String","intern","()Ljava/lang/String;")){return 0;}
+	if(!is_static&&matches(c,m,"java/util/HashMap","prepareArray","([Ljava/lang/Object;)[Ljava/lang/Object;")){uint64_t array=current_frame.stack[--current_frame.sp];current_frame.sp--;current_frame.stack[current_frame.sp++]=array;return 0;}
 	if(!is_static&&matches(c,m,"java/lang/StringBuilder","<init>","()V")){current_frame.sp--;return 0;}
 	if(!is_static&&matches(c,m,"java/lang/StringBuilder","<init>","(I)V")){current_frame.sp-=2;return 0;}
 	if(!is_static&&matches(c,m,"java/lang/StringBuilder","<init>","(Ljava/lang/String;)V")){uint64_t value=current_frame.stack[--current_frame.sp],builder=current_frame.stack[--current_frame.sp];if(jvmr_heap_builder_append_string(builder,value))return -1;return 0;}
