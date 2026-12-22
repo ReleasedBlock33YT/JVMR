@@ -228,6 +228,11 @@ static void test_class_file(const char *path) {
 			"method using ldc executes");
 		CHECK(current_frame.sp == 1 && (int32_t)current_frame.stack[0] == 123456,
 			"ldc resolves integer constants from the constant pool");
+		uint64_t wide_arguments[2] = { 1000000000ULL, 7 };
+		CHECK(jvmr_execute_class_method_args(&klass, "longLocalProbe", "(JI)J", wide_arguments, 2) == 0,
+			"long arguments and wide local indexes execute");
+		CHECK(current_frame.sp == 1 && (int64_t)current_frame.stack[0] == 1000000007LL,
+			"long arguments retain JVM two-local-slot indexing");
 		CHECK(jvmr_execute_class_method(&klass, "staticValue", "()I") == 0,
 			"first static access runs class initialization");
 		CHECK(current_frame.sp == 1 && current_frame.stack[0] == 11,

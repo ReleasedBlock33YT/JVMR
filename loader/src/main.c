@@ -82,17 +82,23 @@ static int run_classpath(int argc, char **argv) {
 		free(paths); jvmr_classloader_destroy(loader); return INIT_FAIL;
 	}
 	jvmr_runtime_set_classloader(loader);
-	int instance = argc > 4 && !strcmp(argv[4], "--instance");
-	const char *method_name = instance ? (argc > 5 ? argv[5] : "") : (argc > 4 ? argv[4] : "main");
-	const char *descriptor = instance ? (argc > 6 ? argv[6] : "") : (argc > 5 ? argv[5] : "([Ljava/lang/String;)V");
+	int argument_start=4;
+	if(argc>7&&!strcmp(argv[4],"--bootstrap")){
+		char bootstrap_name[1024];if(strlen(argv[5])>=sizeof(bootstrap_name)){jvmr_runtime_set_classloader(NULL);free(paths);jvmr_classloader_destroy(loader);return INIT_FAIL;}strcpy(bootstrap_name,argv[5]);for(char *p=bootstrap_name;*p;p++)if(*p=='.')*p='/';
+		const JVMR_Class *bootstrap_class=jvmr_classloader_load(loader,bootstrap_name,NULL,0);if(!bootstrap_class||jvmr_execute_class_method_args(bootstrap_class,argv[6],argv[7],NULL,0)!=0){fprintf(stderr,"[JVMR/ERROR] bootstrap method %s.%s%s failed.\n",argv[5],argv[6],argv[7]);jvmr_runtime_set_classloader(NULL);free(paths);jvmr_classloader_destroy(loader);return INIT_FAIL;}argument_start=8;
+	}
+	int instance = argc > argument_start && !strcmp(argv[argument_start], "--instance");
+	const char *method_name = instance ? (argc > argument_start+1 ? argv[argument_start+1] : "") : (argc > argument_start ? argv[argument_start] : "main");
+	const char *descriptor = instance ? (argc > argument_start+2 ? argv[argument_start+2] : "") : (argc > argument_start+1 ? argv[argument_start+1] : "([Ljava/lang/String;)V");
 	uint64_t arguments[1] = { 0 };
 	uint16_t argument_count = 0;
 	if (!strcmp(method_name, "main") && !strcmp(descriptor, "([Ljava/lang/String;)V")) {
-		int array = jvmr_heap_new_array(JVMR_HEAP_REF_ARRAY, argc > 6 ? argc - 6 : 0);
+		int args_start=instance?argument_start+3:argument_start+2;
+		int array = jvmr_heap_new_array(JVMR_HEAP_REF_ARRAY, argc > args_start ? argc - args_start : 0);
 		if (array < 0) { jvmr_runtime_set_classloader(NULL); free(paths); jvmr_classloader_destroy(loader); return INIT_FAIL; }
-		for (int i = 6; i < argc; i++) {
+		for (int i = args_start; i < argc; i++) {
 			int string = jvmr_heap_new_string((const uint8_t *)argv[i], (uint16_t)strlen(argv[i]), klass);
-			if (string < 0 || jvmr_heap_array_store((uint64_t)array, i - 6, (uint64_t)string)) {
+			if (string < 0 || jvmr_heap_array_store((uint64_t)array, i - args_start, (uint64_t)string)) {
 				jvmr_runtime_set_classloader(NULL); free(paths); jvmr_classloader_destroy(loader); return INIT_FAIL;
 			}
 		}

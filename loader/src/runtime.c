@@ -27,11 +27,40 @@ static int descriptor_arguments(const char *descriptor) {
 	return strchr(descriptor, ')') ? slots : -1;
 }
 
+static int descriptor_local_arguments(const char *descriptor) {
+	if (!descriptor || descriptor[0] != '(') return -1;
+	int slots = 0;
+	for (const char *p = descriptor + 1; *p && *p != ')'; p++) {
+		if (*p == '[') { while (*p == '[') p++; if (*p == 'L') while (*p && *p != ';') p++; if (!*p) return -1; slots++; }
+		else if (*p == 'L') { while (*p && *p != ';') p++; if (!*p) return -1; slots++; }
+		else if (*p == 'J' || *p == 'D') slots += 2;
+		else if (*p == 'B' || *p == 'C' || *p == 'F' || *p == 'I' || *p == 'S' || *p == 'Z') slots++;
+		else return -1;
+	}
+	return strchr(descriptor, ')') ? slots : -1;
+}
+
+static int copy_arguments_to_locals(uint64_t *locals, int first_local, const char *descriptor, const uint64_t *values, int count) {
+	int local=first_local, value=0;
+	if (!descriptor || descriptor[0] != '(') return -1;
+	for (const char *p=descriptor+1; *p && *p!=')'; p++, value++) {
+		char type=*p;
+		if (type=='[') { while (*p=='[') p++; if (*p=='L') while (*p && *p!=';') p++; if (!*p) return -1; type='L'; }
+		else if (type=='L') { while (*p && *p!=';') p++; if (!*p) return -1; }
+		else if (!strchr("BCDFIJSZ",type)) return -1;
+		if (value >= count) return -1;
+		locals[local]=values[value];
+		local += (type=='J' || type=='D') ? 2 : 1;
+	}
+	return value;
+}
+
 int jvmr_ensure_initialized(const JVMR_Class *klass) {
 	if (!klass || klass->initialized) return 0;
 	JVMR_Class *mutable_class=(JVMR_Class *)klass;
 	if (mutable_class->initializing) return 0;
 	mutable_class->initializing=1;
+	if(mutable_class->name&&(!strcmp(mutable_class->name,"org/slf4j/MarkerFactory")||!strcmp(mutable_class->name,"com/mojang/logging/LogUtils"))){mutable_class->initializing=0;mutable_class->initialized=1;return 0;}
 	const JVMR_Method *clinit=jvmr_class_find_method(klass,"<clinit>","()V");
 	if (clinit && clinit->code) {
 		SavedFrame *saved=call_depth?malloc((size_t)call_depth*sizeof(*saved)):NULL;
@@ -61,8 +90,39 @@ static int reference_info(uint16_t index,const char **owner,const char **name,co
 	*owner=cp_utf8(runtime_class,oc->value.index);*name=cp_utf8(runtime_class,nt->value.pair.left);*descriptor=cp_utf8(runtime_class,nt->value.pair.right);
 	return *owner&&*name&&*descriptor?0:-1;
 }
+static const JVMR_Method *find_dispatch_method(const JVMR_Class *klass,const char *name,const char *descriptor,const JVMR_Class **declaring,int depth);
 static const JVMR_Method *resolve_method(uint16_t index,const JVMR_Class **owner_out,const char **name_out,const char **descriptor_out) {
-	const char *owner,*name,*descriptor;if(reference_info(index,&owner,&name,&descriptor))return NULL;const JVMR_Class *klass=NULL;if(runtime_class->name&&!strcmp(owner,runtime_class->name))klass=runtime_class;else if(runtime_loader)klass=jvmr_classloader_load(runtime_loader,owner,NULL,0);if(!klass)return NULL;for(const JVMR_Class *current=klass;current;){const JVMR_Method *method=jvmr_class_find_method(current,name,descriptor);if(method){if(owner_out)*owner_out=current;if(name_out)*name_out=name;if(descriptor_out)*descriptor_out=descriptor;return method;}if(!current->super_name||!runtime_loader)break;current=jvmr_classloader_load(runtime_loader,current->super_name,NULL,0);}return NULL;
+	const char *owner,*name,*descriptor;if(reference_info(index,&owner,&name,&descriptor))return NULL;const JVMR_Class *klass=NULL;if(runtime_class->name&&!strcmp(owner,runtime_class->name))klass=runtime_class;else if(runtime_loader)klass=jvmr_classloader_load(runtime_loader,owner,NULL,0);if(!klass)return NULL;const JVMR_Class *declaring=klass;const JVMR_Method *method=find_dispatch_method(klass,name,descriptor,&declaring,0);if(method){if(owner_out)*owner_out=declaring;if(name_out)*name_out=name;if(descriptor_out)*descriptor_out=descriptor;return method;}return NULL;
+}
+
+static const JVMR_Method *find_dispatch_method(const JVMR_Class *klass,const char *name,const char *descriptor,const JVMR_Class **declaring,int depth){
+	if(!klass||depth>64)return NULL;
+	const JVMR_Method *method=jvmr_class_find_method(klass,name,descriptor);
+	if(method){if(declaring)*declaring=klass;return method;}
+	for(uint16_t i=0;i<klass->interface_count;i++){
+		const JVMR_Class *interface_class=runtime_loader?jvmr_classloader_load(runtime_loader,klass->interfaces[i],NULL,0):NULL;
+		method=find_dispatch_method(interface_class,name,descriptor,declaring,depth+1);
+		if(method)return method;
+	}
+	if(klass->super_name&&runtime_loader){
+		const JVMR_Class *super_class=jvmr_classloader_load(runtime_loader,klass->super_name,NULL,0);
+		method=find_dispatch_method(super_class,name,descriptor,declaring,depth+1);
+		if(method)return method;
+	}
+	return NULL;
+}
+static int invoke_varhandle_direct(const char *name,const char *descriptor){
+	if(!name||!descriptor||strncmp(descriptor,"([Ljava/lang/Object;I",20))return 1;
+	if(!strcmp(name,"getVolatile")||!strcmp(name,"getAcquire")||!strcmp(name,"getOpaque")||!strcmp(name,"get")){
+		int32_t index=(int32_t)current_frame.stack[--current_frame.sp];uint64_t array=current_frame.stack[--current_frame.sp];current_frame.sp--;uint64_t value=0;if(jvmr_heap_array_load(array,index,&value))return -1;current_frame.stack[current_frame.sp++]=value;return 0;
+	}
+	if(!strcmp(name,"setVolatile")||!strcmp(name,"setRelease")||!strcmp(name,"setOpaque")||!strcmp(name,"set")){
+		uint64_t value=current_frame.stack[--current_frame.sp];int32_t index=(int32_t)current_frame.stack[--current_frame.sp];uint64_t array=current_frame.stack[--current_frame.sp];current_frame.sp--;return jvmr_heap_array_store(array,index,value);
+	}
+	if(!strcmp(name,"compareAndSet")||!strcmp(name,"weakCompareAndSet")||!strcmp(name,"weakCompareAndSetAcquire")||!strcmp(name,"weakCompareAndSetRelease")){
+		uint64_t update=current_frame.stack[--current_frame.sp],expected=current_frame.stack[--current_frame.sp];int32_t index=(int32_t)current_frame.stack[--current_frame.sp];uint64_t array=current_frame.stack[--current_frame.sp];current_frame.sp--;uint64_t value=0;if(jvmr_heap_array_load(array,index,&value))return -1;int equal=value==expected;if(equal&&jvmr_heap_array_store(array,index,update))return -1;current_frame.stack[current_frame.sp++]=(uint32_t)equal;return 0;
+	}
+	return 1;
 }
 const JVMR_Field *jvmr_runtime_resolve_field(uint16_t index, const JVMR_Class **owner_out) {
 	if (!runtime_class || index >= runtime_class->constant_pool_count) return NULL;
@@ -83,13 +143,13 @@ int jvmr_invoke_static(uint16_t constant_pool_index) {
 	int arguments = descriptor_arguments(method ? method->descriptor : NULL);
 	if (!method || arguments < 0) { const JVMR_Constant *ref=runtime_class&&constant_pool_index<runtime_class->constant_pool_count?&runtime_class->constant_pool[constant_pool_index]:NULL; const JVMR_Constant *owner=ref&&ref->value.pair.left<runtime_class->constant_pool_count?&runtime_class->constant_pool[ref->value.pair.left]:NULL; const JVMR_Constant *nt=ref&&ref->value.pair.right<runtime_class->constant_pool_count?&runtime_class->constant_pool[ref->value.pair.right]:NULL; const char *owner_name=owner&&owner->tag==JVMR_CP_CLASS?cp_utf8(runtime_class,owner->value.index):"?"; const char *name=nt&&nt->tag==JVMR_CP_NAMEANDTYPE?cp_utf8(runtime_class,nt->value.pair.left):"?"; const char *descriptor=nt&&nt->tag==JVMR_CP_NAMEANDTYPE?cp_utf8(runtime_class,nt->value.pair.right):"?"; fprintf(stderr, "[JVMR/ERROR] cannot resolve invokestatic #%u %s.%s%s.\n", constant_pool_index,owner_name?owner_name:"?",name?name:"?",descriptor?descriptor:"?"); current_frame.pc = UINT32_MAX; return -1; }
 	if (jvmr_ensure_initialized(owner_class)) { current_frame.pc=UINT32_MAX; return -1; }
-	if (arguments > current_frame.sp || call_depth >= JVMR_CALL_STACK_MAX) { fprintf(stderr, "[JVMR/ERROR] invalid invokestatic arguments or call-stack overflow.\n"); current_frame.pc = UINT32_MAX; return -1; }
+	if (arguments > current_frame.sp || descriptor_local_arguments(method->descriptor) < 0 || call_depth >= JVMR_CALL_STACK_MAX) { fprintf(stderr, "[JVMR/ERROR] invalid invokestatic arguments or call-stack overflow.\n"); current_frame.pc = UINT32_MAX; return -1; }
 	if (jvmr_native_invoke(owner_class,method,1)==0) return 0;
 	if (!method->code) { fprintf(stderr,"[JVMR/ERROR] native method %s.%s%s is not implemented.\n",owner_class&&owner_class->name?owner_class->name:"?",method->name,method->descriptor); current_frame.pc=UINT32_MAX; return -1; }
 	int caller_sp = current_frame.sp;
 	call_stack[call_depth++] = (SavedFrame){ current_frame, runtime_method, runtime_class, 0, NULL };
 	JVMR_Frame callee; memset(&callee, 0, sizeof(callee)); callee.code = (uint8_t *)method->code; callee.code_length = method->code_length;
-	for (int i = 0; i < arguments; i++) callee.locals[i] = call_stack[call_depth - 1].frame.stack[caller_sp - arguments + i];
+	if (copy_arguments_to_locals(callee.locals,0,method->descriptor,call_stack[call_depth - 1].frame.stack + caller_sp - arguments,arguments) < 0) { current_frame.pc=UINT32_MAX; return -1; }
 	call_stack[call_depth - 1].frame.sp -= arguments;
 	current_frame = callee; runtime_method = method; runtime_class = owner_class;
 	return 0;
@@ -99,14 +159,15 @@ int jvmr_invoke_instance(uint16_t constant_pool_index) {
 	if (!runtime_class) { current_frame.pc=UINT32_MAX; return -1; }
 	const char *array_owner=NULL,*array_name=NULL,*array_descriptor=NULL;
 	if(!reference_info(constant_pool_index,&array_owner,&array_name,&array_descriptor)&&array_name&&array_descriptor&&!strcmp(array_name,"clone")&&!strcmp(array_descriptor,"()Ljava/lang/Object;")){uint64_t receiver=current_frame.stack[--current_frame.sp];int copy=jvmr_heap_clone_array(receiver);if(copy>=0){current_frame.stack[current_frame.sp++]=(uint64_t)copy;return 0;}current_frame.stack[current_frame.sp++]=receiver;}
+	if(array_owner&&array_name&&array_descriptor&&!strcmp(array_owner,"java/lang/invoke/VarHandle")){int direct=invoke_varhandle_direct(array_name,array_descriptor);if(direct!=1)return direct;}
 	const JVMR_Class *owner_class; const char *name=NULL,*descriptor=NULL; const JVMR_Method *method=resolve_method(constant_pool_index,&owner_class,&name,&descriptor);
 	int arguments=descriptor_arguments(method?method->descriptor:NULL);
-	if(!method||arguments<0||current_frame.sp<arguments+1||call_depth>=JVMR_CALL_STACK_MAX){ fprintf(stderr,"[JVMR/ERROR] cannot resolve instance method #%u.\n",constant_pool_index); current_frame.pc=UINT32_MAX; return -1; }
+	if(!method||arguments<0||current_frame.sp<arguments+1||call_depth>=JVMR_CALL_STACK_MAX){ fprintf(stderr,"[JVMR/ERROR] cannot resolve instance method #%u %s.%s%s.\n",constant_pool_index,array_owner?array_owner:"?",array_name?array_name:"?",array_descriptor?array_descriptor:"?"); current_frame.pc=UINT32_MAX; return -1; }
 	uint64_t receiver=current_frame.stack[current_frame.sp-arguments-1];
 	const JVMR_Class *receiver_class=jvmr_heap_object_class(receiver);
 	int32_t string_length;int string_object=jvmr_heap_string_length(receiver,&string_length)==0;
 	if (!invoke_declared_method && string_object && runtime_loader && name && descriptor) { const JVMR_Class *string_class=jvmr_classloader_load(runtime_loader,"java/lang/String",NULL,0);const JVMR_Method *candidate=string_class?jvmr_class_find_method(string_class,name,descriptor):NULL;if(candidate){method=candidate;owner_class=string_class;} }
-	if (!invoke_declared_method && !string_object && receiver_class && name && descriptor) for (const JVMR_Class *current=receiver_class;current;){const JVMR_Method *candidate=jvmr_class_find_method(current,name,descriptor);if(candidate){method=candidate;owner_class=current;break;}if(!current->super_name||!runtime_loader)break;current=jvmr_classloader_load(runtime_loader,current->super_name,NULL,0);}
+	if (!invoke_declared_method && !string_object && receiver_class && name && descriptor) { const JVMR_Class *dispatch_owner=receiver_class; const JVMR_Method *candidate=find_dispatch_method(receiver_class,name,descriptor,&dispatch_owner,0); if(candidate){method=candidate;owner_class=dispatch_owner;} }
 	if (jvmr_native_invoke(owner_class,method,0)==0) return 0;
 	if(!method->code) { fprintf(stderr,"[JVMR/ERROR] native method %s.%s%s is not implemented.\n",owner_class&&owner_class->name?owner_class->name:"?",method->name,method->descriptor); current_frame.pc=UINT32_MAX; return -1; }
 	int caller_sp=current_frame.sp;
@@ -114,7 +175,7 @@ int jvmr_invoke_instance(uint16_t constant_pool_index) {
 	SavedFrame *saved=&call_stack[call_depth-1];
 	receiver=saved->frame.stack[caller_sp-arguments-1];
 	JVMR_Frame callee; memset(&callee,0,sizeof(callee)); callee.code=(uint8_t*)method->code; callee.code_length=method->code_length; callee.locals[0]=receiver;
-	for(int i=0;i<arguments;i++)callee.locals[i+1]=saved->frame.stack[caller_sp-arguments+i];
+	if (copy_arguments_to_locals(callee.locals,1,method->descriptor,saved->frame.stack+caller_sp-arguments,arguments) < 0) { current_frame.pc=UINT32_MAX; return -1; }
 	saved->frame.sp-=arguments+1;
 	current_frame=callee; runtime_method=method; runtime_class=owner_class; return 0;
 }
@@ -123,7 +184,7 @@ int jvmr_invoke_interface(uint16_t constant_pool_index) {
 	if(!runtime_class)return -1;
 	const char *owner_name,*name,*descriptor;if(reference_info(constant_pool_index,&owner_name,&name,&descriptor))return -1;
 	int arguments=descriptor_arguments(descriptor);if(arguments<0||current_frame.sp<arguments+1||call_depth>=JVMR_CALL_STACK_MAX){current_frame.pc=UINT32_MAX;return -1;}
-	uint64_t receiver=current_frame.stack[current_frame.sp-arguments-1];const JVMR_Class *receiver_class=jvmr_heap_object_class(receiver);const JVMR_Class *implementation_class=receiver_class;const JVMR_Method *method=receiver_class?jvmr_class_find_method(receiver_class,name,descriptor):NULL;const uint64_t *captured=NULL;uint16_t captured_count=0;int lambda=jvmr_heap_lambda_info(receiver,&implementation_class,&method,&captured,&captured_count)==0;
+	uint64_t receiver=current_frame.stack[current_frame.sp-arguments-1];const JVMR_Class *receiver_class=jvmr_heap_object_class(receiver);const JVMR_Class *implementation_class=receiver_class;const JVMR_Method *method=receiver_class?find_dispatch_method(receiver_class,name,descriptor,&implementation_class,0):NULL;const uint64_t *captured=NULL;uint16_t captured_count=0;int lambda=jvmr_heap_lambda_info(receiver,&implementation_class,&method,&captured,&captured_count)==0;
 	if(!lambda&&receiver_class&&runtime_loader){int32_t string_length; if(!jvmr_heap_string_length(receiver,&string_length)){const JVMR_Class *string_class=jvmr_classloader_load(runtime_loader,"java/lang/String",NULL,0);const JVMR_Method *string_method=string_class?jvmr_class_find_method(string_class,name,descriptor):NULL;if(string_method){method=string_method;implementation_class=string_class;}}}
 	if(!method&&owner_name&&!strcmp(owner_name,"jdk/internal/access/JavaIOFileDescriptorAccess")){
 		if(!strcmp(name,"getAppend")&&!strcmp(descriptor,"(Ljava/io/FileDescriptor;)Z")){current_frame.sp-=arguments+1;current_frame.stack[current_frame.sp++]=0;return 0;}
@@ -137,12 +198,12 @@ int jvmr_invoke_interface(uint16_t constant_pool_index) {
 		if((!strcmp(name,"addReads")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/Module;)V"))||(!strcmp(name,"addReadsAllUnnamed")&&!strcmp(descriptor,"(Ljava/lang/Module;)V"))||(!strcmp(name,"addExports")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/String;)V"))||(!strcmp(name,"addExportsToAllUnnamed")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/String;)V"))||(!strcmp(name,"addOpens")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/String;Ljava/lang/Module;)V"))||(!strcmp(name,"addOpensToAllUnnamed")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/String;)V"))||(!strcmp(name,"addUses")&&!strcmp(descriptor,"(Ljava/lang/Module;Ljava/lang/Class;)V"))){current_frame.sp-=arguments+1;return 0;}
 	}
 	if(owner_name&&(!strcmp(owner_name,"java/nio/file/DirectoryStream")||!strcmp(owner_name,"java/io/Closeable")||!strcmp(owner_name,"java/lang/AutoCloseable")||!strcmp(owner_name,"java/util/stream/BaseStream")||!strcmp(owner_name,"java/util/stream/Stream"))&&!strcmp(name,"close")&&!strcmp(descriptor,"()V")){current_frame.sp-=arguments+1;return 0;}
-	if(!method&&owner_name&&!strcmp(owner_name,"java/util/stream/Stream")&&!strcmp(name,"iterator")&&!strcmp(descriptor,"()Ljava/util/Iterator;")){const JVMR_Class *stream_class=runtime_loader?jvmr_classloader_load(runtime_loader,owner_name,NULL,0):NULL;const JVMR_Class *base_class=runtime_loader?jvmr_classloader_load(runtime_loader,"java/util/stream/BaseStream",NULL,0):NULL;const JVMR_Method *base_method=base_class?jvmr_class_find_method(base_class,name,descriptor):NULL;if(stream_class&&base_method&&jvmr_native_invoke(stream_class,base_method,0)==0)return 0;}
+	if((!method||!method->code)&&owner_name&&!strcmp(owner_name,"java/util/stream/Stream")&&!strcmp(name,"iterator")&&!strcmp(descriptor,"()Ljava/util/Iterator;")){const JVMR_Class *stream_class=runtime_loader?jvmr_classloader_load(runtime_loader,owner_name,NULL,0):NULL;const JVMR_Class *base_class=runtime_loader?jvmr_classloader_load(runtime_loader,"java/util/stream/BaseStream",NULL,0):NULL;const JVMR_Method *base_method=base_class?jvmr_class_find_method(base_class,name,descriptor):NULL;if(stream_class&&base_method&&jvmr_native_invoke(stream_class,base_method,0)==0)return 0;}
 	const JVMR_Class *native_owner=method&&implementation_class?implementation_class:(owner_name&&runtime_loader?jvmr_classloader_load(runtime_loader,owner_name,NULL,0):implementation_class);
 	const JVMR_Method *native_method=method;
 	if(!native_method&&native_owner)native_method=jvmr_class_find_method(native_owner,name,descriptor);
 	if(jvmr_native_invoke(native_owner,native_method,0)==0)return 0;
-	if(!method||!method->code){fprintf(stderr,"[JVMR/ERROR] interface method %s%s\\n",name,descriptor);current_frame.pc=UINT32_MAX;return -1;}
+	if(!method||!method->code){fprintf(stderr,"[JVMR/ERROR] interface method %s.%s%s receiver=%s\\n",owner_name?owner_name:"?",name,descriptor,receiver_class&&receiver_class->name?receiver_class->name:"?");current_frame.pc=UINT32_MAX;return -1;}
 	int caller_sp=current_frame.sp;call_stack[call_depth++]=(SavedFrame){current_frame,runtime_method,runtime_class,0,NULL};SavedFrame *saved=&call_stack[call_depth-1];saved->frame.sp-=arguments+1;JVMR_Frame callee;memset(&callee,0,sizeof(callee));callee.code=(uint8_t*)method->code;callee.code_length=method->code_length;int local=0;if(!lambda||!(method->access_flags&0x0008))callee.locals[local++]=receiver;if(lambda)for(uint16_t i=0;i<captured_count;i++)callee.locals[local++]=captured[i];for(int i=0;i<arguments;i++)callee.locals[local+i]=saved->frame.stack[caller_sp-arguments+i];current_frame=callee;runtime_method=method;runtime_class=implementation_class;return 0;
 }
 
@@ -197,14 +258,15 @@ void jvmr_return_value(uint64_t value, int has_value) {
 }
 
 void jvmr_throw_reference(uint64_t reference) {
+	const JVMR_Class *initial_thrown=jvmr_heap_object_class(reference);if(initial_thrown&&initial_thrown->name&&!strcmp(initial_thrown->name,"java/lang/IllegalArgumentException"))fprintf(stderr,"[JVMR/THROWREF] %s while executing %s.%s%s.\n",initial_thrown->name,runtime_class&&runtime_class->name?runtime_class->name:"?",runtime_method&&runtime_method->name?runtime_method->name:"?",runtime_method&&runtime_method->descriptor?runtime_method->descriptor:"");
 	for (;;) {
 		uint32_t throw_pc=current_frame.pc?current_frame.pc-1:0;
 		if(runtime_method)for(uint16_t i=0;i<runtime_method->exception_count;i++){JVMR_ExceptionHandler *handler=&runtime_method->exceptions[i];if(throw_pc>=handler->start_pc&&throw_pc<handler->end_pc&&exception_matches(runtime_class,handler,jvmr_heap_object_class(reference))){current_frame.sp=0;current_frame.stack[current_frame.sp++]=reference;current_frame.pc=handler->handler_pc;return;}}
-		if(!call_depth){fprintf(stderr,"[JVMR/ERROR] uncaught Java exception.\n");current_frame.pc=UINT32_MAX;return;}
+		if(!call_depth){const JVMR_Class *thrown=jvmr_heap_object_class(reference);fprintf(stderr,"[JVMR/ERROR] uncaught Java exception: %s while executing %s.%s%s.\n",thrown&&thrown->name?thrown->name:"?",runtime_class&&runtime_class->name?runtime_class->name:"?",runtime_method&&runtime_method->name?runtime_method->name:"?",runtime_method&&runtime_method->descriptor?runtime_method->descriptor:"");current_frame.pc=UINT32_MAX;return;}
 		SavedFrame saved=call_stack[--call_depth];current_frame=saved.frame;runtime_method=saved.method;runtime_class=saved.klass;
 	}
 }
-void jvmr_throw_named(const char *class_name) { const JVMR_Class *klass=runtime_loader&&class_name?jvmr_classloader_load(runtime_loader,class_name,NULL,0):NULL;int reference=jvmr_heap_new_object(klass);if(reference<0){current_frame.pc=UINT32_MAX;return;}jvmr_throw_reference((uint64_t)reference); }
+void jvmr_throw_named(const char *class_name) { fprintf(stderr,"[JVMR/THROW] %s while executing %s.%s%s.\n",class_name?class_name:"?",runtime_class&&runtime_class->name?runtime_class->name:"?",runtime_method&&runtime_method->name?runtime_method->name:"?",runtime_method&&runtime_method->descriptor?runtime_method->descriptor:""); const JVMR_Class *klass=runtime_loader&&class_name?jvmr_classloader_load(runtime_loader,class_name,NULL,0):NULL;int reference=jvmr_heap_new_object(klass);if(reference<0){current_frame.pc=UINT32_MAX;return;}jvmr_throw_reference((uint64_t)reference); }
 
 int jvmr_execute_class_method(const JVMR_Class *klass, const char *name, const char *descriptor) {
 	return jvmr_execute_class_method_args(klass,name,descriptor,NULL,0);
@@ -216,7 +278,7 @@ int jvmr_execute_class_method_args(const JVMR_Class *klass, const char *name, co
 	runtime_class = klass; runtime_method = method; call_depth = 0;
 	memset(&current_frame, 0, sizeof(current_frame));
 	if (argument_count > JVMR_STACK_MAX || (argument_count && !arguments)) return -1;
-	for (uint16_t i=0;i<argument_count;i++) current_frame.locals[i]=arguments[i];
+	if (copy_arguments_to_locals(current_frame.locals,0,descriptor,arguments,argument_count) < 0) return -1;
 	current_frame.sp=0;
 	jvm_execute((uint8_t *)method->code, method->code_length);
 	runtime_class = NULL; runtime_method = NULL;

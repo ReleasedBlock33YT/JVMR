@@ -58,6 +58,9 @@ public final class Fixture {
     public static int nativeClock() {
         return System.currentTimeMillis() >= 0L ? 1 : 0;
     }
+    public static long longLocalProbe(long value, int extra) {
+        return value + extra;
+    }
     public static int platformValue() {
         return System.getProperty("java.version").length() + Runtime.getRuntime().availableProcessors();
     }

@@ -54,11 +54,16 @@ static void load_constant(uint16_t index) {
 	const JVMR_Constant *constant=&klass->constant_pool[index];
 	if(constant->tag==JVMR_CP_INTEGER) current_frame.stack[current_frame.sp++]=(uint64_t)(int64_t)(int32_t)constant->value.integer;
 	else if(constant->tag==JVMR_CP_FLOAT) current_frame.stack[current_frame.sp++]=constant->value.float_bits;
-	else if(constant->tag==JVMR_CP_LONG||constant->tag==JVMR_CP_DOUBLE) current_frame.stack[current_frame.sp++]=constant->value.wide;
+	else if(constant->tag==JVMR_CP_LONG||constant->tag==JVMR_CP_DOUBLE) {
+		current_frame.stack[current_frame.sp++]=constant->value.wide;
+	}
 	else if(constant->tag==JVMR_CP_CLASS){const JVMR_Class *represented=jvmr_runtime_resolve_class(index);const JVMR_Class *class_class=jvmr_runtime_load_class_name("java/lang/Class");int reference=represented?jvmr_heap_new_class_mirror(represented,class_class): -1;if(reference<0){current_frame.pc=UINT32_MAX;return;}current_frame.stack[current_frame.sp++]=(uint64_t)reference;}
 	else if(constant->tag==JVMR_CP_STRING&&constant->value.index<klass->constant_pool_count&&klass->constant_pool[constant->value.index].tag==JVMR_CP_UTF8){const JVMR_Constant *text=&klass->constant_pool[constant->value.index];const JVMR_Class *string_class=jvmr_runtime_load_class_name("java/lang/String");int reference=jvmr_heap_new_string(text->value.utf8.bytes,text->value.utf8.length,string_class?string_class:klass);if(reference<0){current_frame.pc=UINT32_MAX;return;}current_frame.stack[current_frame.sp++]=(uint64_t)reference;}
 	else { fprintf(stderr,"[JVMR/ERROR] ldc reference constant is unsupported.\n"); current_frame.pc=UINT32_MAX; }
 }
 void handler_ldc(void) { load_constant(fetch_bytecode()); }
 void handler_ldc_w(void) { load_constant((uint16_t)((fetch_bytecode()<<8)|fetch_bytecode())); }
-void handler_ldc2_w(void) { load_constant((uint16_t)((fetch_bytecode()<<8)|fetch_bytecode())); }
+void handler_ldc2_w(void) {
+	uint16_t index=(uint16_t)((fetch_bytecode()<<8)|fetch_bytecode());
+	load_constant(index);
+}
